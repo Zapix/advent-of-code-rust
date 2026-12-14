@@ -570,6 +570,137 @@ fn dfs(grid: &mut Vec<Vec<Cell>>, damaged_cells: &mut Vec<(usize, usize)>) -> bo
     damaged_cells.push((i, j));
     false
 }
+
+// ===================== Early checks for dfs_v2 =====================
+
+const DIRS: [(i32, i32); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
+/// Full region check is O(N), so it runs only every N steps (64 was fastest).
+const REGION_CHECK_EVERY: usize = 64;
+
+/// Neighbour of `p` in direction `d`, or None if it falls off the grid.
+fn neighbor(grid: &[Vec<Cell>], p: (usize, usize), d: (i32, i32)) -> Option<(usize, usize)> {
+    let ni = p.0 as i32 + d.0;
+    let nj = p.1 as i32 + d.1;
+    if ni < 0 || nj < 0 {
+        return None;
+    }
+    let (ni, nj) = (ni as usize, nj as usize);
+    (ni < grid.len() && nj < grid[ni].len()).then_some((ni, nj))
+}
+
+/// Can this cell still use direction `d`? Damaged = any direction is still open.
+fn allows(cell: Cell, d: (i32, i32)) -> bool {
+    match cell {
+        Cell::Obstruction => false,
+        Cell::Damaged => true,
+        _ => cell.follow_connection().contains(&d),
+    }
+}
+
+/// Could cell `c` still be linked to its neighbour in direction `d`?
+/// The neighbour must allow the reverse direction and be either unvisited
+/// or one of the two open ends of the path (`current` or `start`).
+fn can_link(
+    grid: &[Vec<Cell>],
+    visited: &HashSet<(usize, usize)>,
+    start: (usize, usize),
+    current: (usize, usize),
+    c: (usize, usize),
+    d: (i32, i32),
+) -> bool {
+    let Some(n) = neighbor(grid, c, d) else {
+        return false;
+    };
+    if visited.contains(&n) && n != current && n != start {
+        return false; // interior of the path: already has both connections
+    }
+    allows(grid[c.0][c.1], d) && allows(grid[n.0][n.1], (-d.0, -d.1))
+}
+
+/// Dead-end check for one unvisited cell: it needs 2 possible links.
+/// A fixed trace needs both of its own directions to be linkable.
+fn is_dead(
+    grid: &[Vec<Cell>],
+    visited: &HashSet<(usize, usize)>,
+    start: (usize, usize),
+    current: (usize, usize),
+    c: (usize, usize),
+) -> bool {
+    let cell = grid[c.0][c.1];
+    match cell {
+        Cell::Obstruction => false,
+        Cell::Damaged => {
+            DIRS.iter()
+                .filter(|&&d| can_link(grid, visited, start, current, c, d))
+                .count()
+                < 2
+        }
+        _ => cell
+            .follow_connection()
+            .into_iter()
+            .any(|d| !can_link(grid, visited, start, current, c, d)),
+    }
+}
+
+/// Local check, O(1): when the path moves `from` -> `current`, `from` becomes
+/// interior, so only its unvisited neighbours can have lost a possible link.
+fn neighbors_dead(
+    grid: &[Vec<Cell>],
+    visited: &HashSet<(usize, usize)>,
+    start: (usize, usize),
+    current: (usize, usize),
+    from: (usize, usize),
+) -> bool {
+    DIRS.iter()
+        .filter_map(|&d| neighbor(grid, from, d))
+        .filter(|n| !visited.contains(n))
+        .any(|n| is_dead(grid, visited, start, current, n))
+}
+
+/// Global check, O(N): every unvisited loop cell must be reachable from the
+/// path's open end `current`. Otherwise the path has walled off a region.
+fn region_split(
+    grid: &[Vec<Cell>],
+    visited: &HashSet<(usize, usize)>,
+    current: (usize, usize),
+    loop_cells: usize,
+) -> bool {
+    let unvisited = loop_cells - visited.len();
+    if unvisited == 0 {
+        return false;
+    }
+    let mut seen = vec![vec![false; grid[0].len()]; grid.len()];
+    let mut stack = Vec::new();
+    for d in DIRS {
+        if let Some(n) = neighbor(grid, current, d) {
+            if !visited.contains(&n)
+                && allows(grid[current.0][current.1], d)
+                && allows(grid[n.0][n.1], (-d.0, -d.1))
+            {
+                seen[n.0][n.1] = true;
+                stack.push(n);
+            }
+        }
+    }
+    let mut reached = 0;
+    while let Some(c) = stack.pop() {
+        reached += 1;
+        for d in DIRS {
+            if let Some(n) = neighbor(grid, c, d) {
+                if !seen[n.0][n.1]
+                    && !visited.contains(&n)
+                    && allows(grid[c.0][c.1], d)
+                    && allows(grid[n.0][n.1], (-d.0, -d.1))
+                {
+                    seen[n.0][n.1] = true;
+                    stack.push(n);
+                }
+            }
+        }
+    }
+    reached < unvisited
+}
+
 fn dfs_v2(
     grid: &mut Vec<Vec<Cell>>,
     visited: &mut HashSet<(usize, usize)>,
@@ -593,6 +724,17 @@ fn dfs_v2(
         return false;
     }
     visited.insert(current);
+    if let Some(f) = from {
+        let s = start.unwrap();
+        let loop_cells = grid.len() * grid[0].len() - obstacles_count;
+        if neighbors_dead(grid, visited, s, current, f)
+            || (visited.len() % REGION_CHECK_EVERY == 0
+                && region_split(grid, visited, current, loop_cells))
+        {
+            visited.remove(&current);
+            return false;
+        }
+    }
     match grid[current.0][current.1] {
         Cell::Obstruction => {
             return false;
@@ -726,13 +868,16 @@ fn main() -> Result<()> {
             }
         }
         let mut visited = HashSet::<(usize, usize)>::new();
-        dfs_v2(
-            &mut grid,
-            &mut visited,
-            obstacles_count,
-            None,
-            None,
-            start_cell.unwrap(),
+        ensure!(
+            dfs_v2(
+                &mut grid,
+                &mut visited,
+                obstacles_count,
+                None,
+                None,
+                start_cell.unwrap(),
+            ),
+            "no loop through all cells found"
         );
         // trace_path(&grid, start_cell.unwrap());
 
